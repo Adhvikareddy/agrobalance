@@ -1,0 +1,404 @@
+// AgroBalance - Phase 1 Database Schema
+// Designed for extensibility: future tables (Subscriptions, Payments, CropSuggestions,
+// SupplyCaps, Contracts, AdvanceLedger, Deliveries, QRLotTags, TransportCostPools)
+// can be added without rewriting existing tables.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────
+// CORE: Users & Roles
+// ─────────────────────────────────────────────
+
+enum Role {
+  ADMIN
+  FARMER
+  CONSUMER
+  COORDINATOR
+  INTERN
+  REVIEWER
+  GOVERNMENT_PARTNER
+}
+
+model User {
+  id        String   @id @default(uuid())
+  phone     String   @unique
+  password  String   // bcrypt hash
+  name      String
+  role      Role
+  language  String   @default("te") // "te" or "en"
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Role-specific profiles (exactly one will be populated)
+  farmer            Farmer?
+  consumer          Consumer?
+  coordinator       Coordinator?
+  intern            Intern?
+  reviewer          Reviewer?
+  governmentPartner GovernmentPartner?
+
+  // Notifications
+  receivedNotifications Notification[] @relation("recipient")
+  sentNotifications     Notification[] @relation("sender")
+
+  // Audit: who entered crop plans or recorded visits
+  enteredCropPlans FarmerCropPlan[] @relation("enteredBy")
+  recordedVisits   FarmVisit[]      @relation("visitRecorder")
+}
+
+// ─────────────────────────────────────────────
+// ROLE PROFILES
+// Each is a separate table so future features (intern applications,
+// coordinator hiring, subscriptions) attach to the right entity
+// without touching the others.
+// ─────────────────────────────────────────────
+
+model Farmer {
+  id                String   @id @default(uuid())
+  userId            String   @unique
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  village           String
+  mandal            String
+  clusterId         String
+  cluster           VillageCluster @relation(fields: [clusterId], references: [id])
+  coordinatorId     String
+  coordinator       Coordinator    @relation(fields: [coordinatorId], references: [id])
+  totalLandAcres    Float
+  soilType          String?  // free text for now; source TBD (Q3)
+  waterAvailability String?  // irrigation, borewell, rain-fed, etc.
+  lastSeasonCropId  String?
+  lastSeasonCrop    Crop?    @relation("farmerLastCrop", fields: [lastSeasonCropId], references: [id])
+  notes             String?  // coordinator notes
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  schemeEnrollments FarmerSchemeEnrollment[]
+  cropPlans         FarmerCropPlan[]
+  farmVisits        FarmVisit[]
+  // Future: contracts, advanceLedgerEntries
+}
+
+model Consumer {
+  id         String           @id @default(uuid())
+  userId     String           @unique
+  user       User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  societyId  String
+  society    ApartmentSociety @relation(fields: [societyId], references: [id])
+  unitNumber String?
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  // Consumer interest/demand requests — separate from future subscription records
+  demandRequests ConsumerDemandRequest[]
+  // Future: subscriptions (separate table, linked here)
+}
+
+model Coordinator {
+  id             String         @id @default(uuid())
+  userId         String         @unique
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  clusterId      String
+  cluster        VillageCluster @relation(fields: [clusterId], references: [id])
+  isFarmerFamily Boolean        @default(false)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  farmers Farmer[]
+}
+
+model Intern {
+  id             String   @id @default(uuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  university     String
+  facultyAdvisor String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  // Future: cropSuggestions (separate table)
+}
+
+model Reviewer {
+  id           String   @id @default(uuid())
+  userId       String   @unique
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  designation  String   // Faculty, Agriculture Officer, etc.
+  organization String   // University or government department
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  // Future: reviewed CropSuggestion records
+}
+
+model GovernmentPartner {
+  id           String   @id @default(uuid())
+  userId       String   @unique
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  designation  String
+  department   String
+  jurisdiction String   // mandal or district
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────
+// LOCATION
+// ─────────────────────────────────────────────
+
+model VillageCluster {
+  id        String   @id @default(uuid())
+  name      String
+  mandal    String   // e.g. Moinabad, Chevella
+  villages  String[] // PostgreSQL text array
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  farmers      Farmer[]
+  coordinators Coordinator[]
+  // Future: supplyCaps, transportCostPools
+}
+
+model ApartmentSociety {
+  id                String   @id @default(uuid())
+  name              String
+  area              String   // e.g. Narsingi, Kokapet, Financial District
+  address           String
+  totalUnits        Int
+  contactPersonName String
+  contactPhone      String
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  consumers  Consumer[]
+  farmVisits FarmVisit[]
+}
+
+// ─────────────────────────────────────────────
+// SEASON & CROPS
+// ─────────────────────────────────────────────
+
+enum SeasonStatus {
+  PLANNING
+  SOWING
+  GROWING
+  HARVESTING
+  COMPLETED
+}
+
+model Season {
+  id        String       @id @default(uuid())
+  name      String       // e.g. "Kharif 2026", "Rabi 2026-27"
+  startDate DateTime
+  endDate   DateTime
+  status    SeasonStatus @default(PLANNING)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  cropPlans      FarmerCropPlan[]
+  demandRequests ConsumerDemandRequest[]
+  deliveryLogs   PilotDeliveryLog[]
+  // Future: supplyCaps, subscriptions, weeklyBaskets, contracts
+}
+
+model Crop {
+  id                  String   @id @default(uuid())
+  nameEn              String
+  nameTe              String
+  category            String   // leafy, root, gourd, fruit_vegetable, etc.
+  typicalYieldPerAcre Float?   // kg, configurable reference
+  typicalGrowingDays  Int?
+  isActive            Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  farmerLastCrop Farmer[]             @relation("farmerLastCrop")
+  cropPlans      FarmerCropPlan[]
+  demandRequests ConsumerDemandRequest[]
+  deliveryLogs   PilotDeliveryLog[]
+  // Future: supplyCaps, cropSuggestions, contracts
+}
+
+// ─────────────────────────────────────────────
+// GOVERNMENT SCHEMES
+// ─────────────────────────────────────────────
+
+model GovernmentScheme {
+  id          String   @id @default(uuid())
+  name        String
+  description String
+  dataFields  Json     @default("[]") // configurable: [{fieldName, fieldType, required}]
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  enrollments FarmerSchemeEnrollment[]
+}
+
+model FarmerSchemeEnrollment {
+  id           String           @id @default(uuid())
+  farmerId     String
+  farmer       Farmer           @relation(fields: [farmerId], references: [id], onDelete: Cascade)
+  schemeId     String
+  scheme       GovernmentScheme @relation(fields: [schemeId], references: [id])
+  enrolledDate DateTime
+  details      Json             @default("{}") // field values matching scheme's dataFields
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  @@unique([farmerId, schemeId])
+}
+
+// ─────────────────────────────────────────────
+// CROP PLANS (what the farmer decides to plant)
+// Phase 1: coordinator enters these. Phase 5 will add
+// CropSuggestion records and a suggestionId FK here.
+// ─────────────────────────────────────────────
+
+enum CropPlanStatus {
+  PROPOSED
+  APPROVED
+  PLANTED
+  GROWING
+  HARVESTED
+  FAILED
+}
+
+model FarmerCropPlan {
+  id                 String         @id @default(uuid())
+  farmerId           String
+  farmer             Farmer         @relation(fields: [farmerId], references: [id], onDelete: Cascade)
+  seasonId           String
+  season             Season         @relation(fields: [seasonId], references: [id])
+  cropId             String
+  crop               Crop           @relation(fields: [cropId], references: [id])
+  acres              Float
+  expectedYieldKg    Float?
+  actualYieldKg      Float?
+  status             CropPlanStatus @default(PROPOSED)
+  enteredById        String
+  enteredBy          User           @relation("enteredBy", fields: [enteredById], references: [id])
+  // Suggestion tracking for pilot report
+  wasSuggested       Boolean        @default(false)
+  followedSuggestion Boolean        @default(false)
+  // Future: suggestionId FK to CropSuggestion
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+}
+
+// ─────────────────────────────────────────────
+// CONSUMER DEMAND REQUESTS
+// Phase 1 only: simple interest expression, NOT a subscription.
+// Future subscriptions will be a separate table linked to Consumer.
+// ─────────────────────────────────────────────
+
+model ConsumerDemandRequest {
+  id         String   @id @default(uuid())
+  consumerId String
+  consumer   Consumer @relation(fields: [consumerId], references: [id], onDelete: Cascade)
+  seasonId   String
+  season     Season   @relation(fields: [seasonId], references: [id])
+  cropId     String
+  crop       Crop     @relation(fields: [cropId], references: [id])
+  quantityKg Float?   // optional: how much they'd want per week
+  notes      String?
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────
+// PILOT DELIVERY LOG
+// Phase 1 only: manual record of what was actually delivered.
+// Future delivery system will be a separate, richer table.
+// ─────────────────────────────────────────────
+
+model PilotDeliveryLog {
+  id         String   @id @default(uuid())
+  seasonId   String
+  season     Season   @relation(fields: [seasonId], references: [id])
+  cropId     String
+  crop       Crop     @relation(fields: [cropId], references: [id])
+  quantityKg Float
+  deliveredTo String  // society name or area
+  deliveryDate DateTime
+  recordedBy  String  // name of person who recorded
+  notes       String?
+  createdAt   DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────
+// TRUST BUILDING: Farm Visits
+// ─────────────────────────────────────────────
+
+enum VisitStatus {
+  SCHEDULED
+  COMPLETED
+  CANCELLED
+}
+
+model FarmVisit {
+  id              String           @id @default(uuid())
+  farmerId        String
+  farmer          Farmer           @relation(fields: [farmerId], references: [id], onDelete: Cascade)
+  visitorName     String           // may be farmer or family member
+  visitorRelation String           // self, son, daughter, etc.
+  societyId       String
+  society         ApartmentSociety @relation(fields: [societyId], references: [id])
+  scheduledDate   DateTime
+  actualDate      DateTime?
+  status          VisitStatus      @default(SCHEDULED)
+  notes           String?
+  recordedById    String
+  recordedBy      User             @relation("visitRecorder", fields: [recordedById], references: [id])
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+}
+
+// ─────────────────────────────────────────────
+// NOTIFICATIONS
+// ─────────────────────────────────────────────
+
+enum NotificationType {
+  SCHEME_ALERT
+  CROP_INFO
+  SEASON_UPDATE
+  DEMAND_UPDATE
+  VISIT_REMINDER
+  GENERAL
+}
+
+model Notification {
+  id          String           @id @default(uuid())
+  recipientId String
+  recipient   User             @relation("recipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  senderId    String?
+  sender      User?            @relation("sender", fields: [senderId], references: [id])
+  type        NotificationType
+  title       String
+  titleTe     String?
+  message     String
+  messageTe   String?
+  isRead      Boolean          @default(false)
+  metadata    Json?            // extra context
+  createdAt   DateTime         @default(now())
+}
+
+// ─────────────────────────────────────────────
+// SYSTEM SETTINGS (all configurable values)
+// ─────────────────────────────────────────────
+
+model SystemSetting {
+  key         String   @id
+  value       String
+  description String
+  category    String   @default("general")
+  updatedAt   DateTime @updatedAt
+}
